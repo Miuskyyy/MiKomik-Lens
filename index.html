@@ -693,7 +693,7 @@
             <span class="px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 text-[9px] font-semibold">CJK + Manga</span>
           </div>
           <select id="setOcrEngine" class="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1.5 text-xs">
-            <option value="gemini_tiled">Gemini Teliti (Default — Halaman + Potongan, Sensitivitas Tinggi)</option>
+            <option value="gemini_tiled">Gemini Teliti (Halaman + Potongan, lebih banyak pemakaian API)</option>
             <option value="gemini">Gemini (1 Pass, Cepat)</option>
             <option value="local">Lokal: Comic Text Detector (CTD) + Manga OCR</option>
           </select>
@@ -1576,7 +1576,7 @@ def run_ocr(req: OcrReq):
           mCtx.putImageData(visualImg, 0, 0);
           const b64 = maskedCanvas.toDataURL('image/png').split(',')[1];
 
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-image:generateContent?key=${encodeURIComponent(apiKey)}`;
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-image:generateContent`;
           const payload = {
             contents: [{
               role: 'user',
@@ -1592,7 +1592,7 @@ def run_ocr(req: OcrReq):
 
           const resp = await fetch(url, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
             body: JSON.stringify(payload)
           });
           if (!resp.ok) return;
@@ -2523,6 +2523,16 @@ Aturan Deteksi & Terjemahan:
 5. Jangan pernah membiarkan kolom "translation" kosong atau sekadar menyalin teks asli jika bisa diterjemahkan ke ${target}.`;
       }
 
+      function extractGeminiText(response, taskLabel = 'pemrosesan') {
+        const candidate = response?.candidates?.[0];
+        const parts = candidate?.content?.parts || [];
+        const text = parts.map(part => part?.text || '').filter(Boolean).join('\n').trim();
+        if (text) return text;
+
+        const reason = candidate?.finishReason || response?.promptFeedback?.blockReason || 'respons kosong';
+        throw new Error('Gemini tidak mengembalikan teks untuk ' + taskLabel + '. Alasan: ' + reason + '. Coba periksa gambar atau pengaturan API.');
+      }
+
       async function callGeminiOCRAndTranslate(page, prevPageSummary = '', targetCanvas = null) {
         const canvasToUse = targetCanvas || page.originalCanvas;
         const base64Data = canvasToUse.toDataURL('image/png').split(',')[1];
@@ -2566,15 +2576,20 @@ Aturan Deteksi & Terjemahan:
         };
 
         const apiKey = getGeminiApiKey();
-        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`;
         const result = await fetchWithExponentialBackoff(apiUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
           body: JSON.stringify(payload)
         });
 
-        const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-        const parsed = JSON.parse(rawText);
+        const rawText = extractGeminiText(result, 'OCR dan terjemahan');
+        let parsed;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch (_) {
+          throw new Error('Format balasan Gemini untuk OCR bukan JSON yang valid. Coba ulangi pemindaian.');
+        }
         return {
           page_summary: parsed.page_summary || '',
           regions: filterValidDetectedRegions(parsed.regions || [], canvasToUse)
@@ -2832,6 +2847,7 @@ Aturan Deteksi & Terjemahan:
           const stepH = H / numSlices;
           const overlap = Math.round(stepH * 0.18);
 
+          let firstTileError = null;
           const slices = [];
           for (let i = 0; i < numSlices; i++) {
             const y0 = Math.max(0, Math.round(i * stepH - (i > 0 ? overlap : 0)));
@@ -2863,9 +2879,16 @@ Aturan Deteksi & Terjemahan:
                   ],
                 });
               }
-            } catch (_) {
-              // Tetap gunakan hasil pemindaian utama jika salah satu tile gagal
+            } catch (tileError) {
+              firstTileError = firstTileError || tileError;
+              console.warn('Pemindaian tambahan Gemini gagal:', tileError);
+              // Kuota 429 tidak akan membaik dengan mengirim permintaan tile berikutnya.
+              if (tileError?.status === 429) break;
             }
+          }
+
+          if (firstTileError) {
+            showToast('Pemindaian utama selesai, tetapi sebagian pemindaian tambahan dilewati. ' + firstTileError.message);
           }
         }
 
@@ -2997,13 +3020,19 @@ Aturan Deteksi & Terjemahan:
         };
 
         const apiKey = getGeminiApiKey();
-        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`;
         const res = await fetchWithExponentialBackoff(apiUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
           body: JSON.stringify(payload),
         });
-        const json = JSON.parse(res?.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+        const translationText = extractGeminiText(res, 'terjemahan');
+        let json;
+        try {
+          json = JSON.parse(translationText);
+        } catch (_) {
+          throw new Error('Format balasan Gemini untuk terjemahan bukan JSON yang valid. Coba ulangi proses.');
+        }
         const transMap = new Map((json.translations || []).map(t => [Number(t.index), String(t.translation || '')]));
 
         const mergedRegions = detected.map((r, i) => ({
@@ -3050,14 +3079,13 @@ Aturan Deteksi & Terjemahan:
           systemInstruction: { parts: [{ text: sysPrompt }] },
         };
 
-        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`;
         const res = await fetchWithExponentialBackoff(apiUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
           body: JSON.stringify(payload),
         });
-        const txt = res?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (!txt) throw new Error('Tidak ada balasan dari AI.');
+        const txt = extractGeminiText(res, 'terjemah ulang satu balon');
         return txt.trim().replace(/^["'“”]+|["'“”]+$/g, '');
       }
 
@@ -3066,27 +3094,92 @@ Aturan Deteksi & Terjemahan:
         const injectedKey = window.__GEMINI_API_KEY__ || window.GEMINI_API_KEY || '';
         const savedKey = window.localStorage.getItem('komiklens_gemini_api_key') || '';
         const key = String(injectedKey || savedKey).trim();
-        if (!key && !window.sessionStorage.getItem('komiklens_missing_key_notice')) {
-          window.sessionStorage.setItem('komiklens_missing_key_notice', '1');
-          showToast('Atur Gemini API Key di tab Pengaturan sebelum menjalankan AI.');
+        if (!key) {
+          if (!window.sessionStorage.getItem('komiklens_missing_key_notice')) {
+            window.sessionStorage.setItem('komiklens_missing_key_notice', '1');
+            showToast('Atur Gemini API Key di tab Pengaturan sebelum menjalankan AI.');
+          }
+          throw new Error('Gemini API Key belum diisi. Buka Pengaturan, masukkan API Key, lalu simpan.');
         }
         return key;
       }
 
-      async function fetchWithExponentialBackoff(url, options, maxRetries = 4) {
-        let delay = 1000;
+      async function fetchWithExponentialBackoff(url, options, maxRetries = 2) {
+        let delay = 1200;
+
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
-          const resp = await fetch(url, options);
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 90000);
+          let resp;
+
+          try {
+            resp = await fetch(url, { ...options, signal: controller.signal });
+          } catch (networkError) {
+            if (controller.signal.aborted) {
+              throw new Error('Permintaan ke Gemini melewati batas waktu 90 detik. Coba gunakan gambar yang lebih kecil atau pilih OCR Gemini Cepat.');
+            }
+            if (attempt < maxRetries) {
+              await new Promise(resolve => setTimeout(resolve, delay));
+              delay *= 2;
+              continue;
+            }
+            throw new Error('Tidak dapat terhubung ke Gemini API. Periksa koneksi internet, lalu coba lagi. Detail: ' + (networkError?.message || 'koneksi gagal'));
+          } finally {
+            clearTimeout(timeoutId);
+          }
+
+          const rawBody = await resp.text().catch(() => '');
+          let data = {};
+          if (rawBody) {
+            try {
+              data = JSON.parse(rawBody);
+            } catch (_) {
+              data = {};
+            }
+          }
+
           if (resp.ok) {
-            return await resp.json();
+            if (!rawBody) return {};
+            if (!data || typeof data !== 'object') {
+              throw new Error('Gemini mengirim balasan yang tidak dapat dibaca. Silakan coba lagi.');
+            }
+            return data;
           }
-          if (attempt === maxRetries || (resp.status !== 429 && resp.status < 500)) {
-            const errBody = await resp.text().catch(() => '');
-            throw new Error(`HTTP ${resp.status} ${errBody.slice(0, 140)}`);
+
+          const apiError = data?.error || {};
+          const apiMessage = String(apiError.message || rawBody || resp.statusText || 'Tidak ada detail dari server.');
+          const apiStatus = apiError.status ? ' · ' + apiError.status : '';
+          let friendlyMessage;
+
+          if (resp.status === 429) {
+            friendlyMessage = 'Kuota atau batas permintaan Gemini API tercapai (429). Google menolak permintaan ini. Periksa batas RPM/TPM/RPD di Google AI Studio. Permintaan tidak diulang otomatis agar aplikasi tidak terus menunggu. Detail: ' + apiMessage;
+          } else if (resp.status === 400 && /API_KEY_INVALID|API key not valid|invalid api key/i.test(apiMessage)) {
+            friendlyMessage = 'Gemini API Key tidak valid. Periksa kembali API Key di Pengaturan. Detail: ' + apiMessage;
+          } else if (resp.status === 401 || resp.status === 403) {
+            friendlyMessage = 'Akses Gemini API ditolak (' + resp.status + '). Periksa apakah API Key benar, Generative Language API aktif, dan pembatasan API Key/referrer sesuai. Detail: ' + apiMessage;
+          } else if (resp.status === 404) {
+            friendlyMessage = 'Model atau endpoint Gemini tidak ditemukan (404). Periksa nama model dan akses model pada proyek Google AI Studio. Detail: ' + apiMessage;
+          } else if (resp.status >= 500) {
+            friendlyMessage = 'Server Gemini sedang bermasalah (' + resp.status + '). Coba lagi beberapa saat. Detail: ' + apiMessage;
+          } else {
+            friendlyMessage = 'Permintaan Gemini API gagal (' + resp.status + apiStatus + '). Detail: ' + apiMessage;
           }
-          await new Promise(r => setTimeout(r, delay));
-          delay *= 2;
+
+          const apiRequestError = new Error(friendlyMessage);
+          apiRequestError.status = resp.status;
+          apiRequestError.apiStatus = apiError.status || '';
+          apiRequestError.apiMessage = apiMessage;
+
+          // Only retry temporary server failures. A 429 quota response is surfaced immediately.
+          if ([500, 502, 503, 504].includes(resp.status) && attempt < maxRetries) {
+            await new Promise(resolve => setTimeout(resolve, delay));
+            delay *= 2;
+            continue;
+          }
+          throw apiRequestError;
         }
+
+        throw new Error('Permintaan Gemini API gagal tanpa detail tambahan.');
       }
 
       function getCurrentPage() {
@@ -4861,6 +4954,8 @@ Aturan Deteksi & Terjemahan:
         progBox.classList.add('flex');
 
         let rollingSummary = startIdx > 0 ? (state.pages[startIdx - 1]?.summaryContext || '') : '';
+        const batchErrors = [];
+        let quotaStopError = null;
 
         try {
           for (let i = startIdx; i <= endIdx; i++) {
@@ -4876,6 +4971,11 @@ Aturan Deteksi & Terjemahan:
               rollingSummary = await processSinglePage(p, rollingSummary);
             } catch (err) {
               console.error(`Error pada halaman ${i + 1}:`, err);
+              batchErrors.push({ page: i + 1, message: err?.message || 'Gagal diproses' });
+              if (err?.status === 429) {
+                quotaStopError = err;
+                break;
+              }
             }
             if (i === state.currentPageIndex) {
               refreshAllUI();
@@ -4883,9 +4983,16 @@ Aturan Deteksi & Terjemahan:
               renderPageListSidebar();
             }
           }
-          progBar.style.width = '100%';
+          if (!quotaStopError) progBar.style.width = '100%';
           if (!state.cancelBatchRequested) {
-            showToast(`Selesai memproses halaman ${fromPage}–${toPage}!`);
+            if (quotaStopError) {
+              showToast('Proses dihentikan karena kuota API mencapai batas pada halaman ' + batchErrors[batchErrors.length - 1].page + '. ' + quotaStopError.message);
+            } else if (batchErrors.length) {
+              const failedPages = batchErrors.map(item => item.page).join(', ');
+              showToast('Proses selesai dengan ' + batchErrors.length + ' halaman gagal (halaman ' + failedPages + '). Error pertama: ' + batchErrors[0].message);
+            } else {
+              showToast(`Selesai memproses halaman ${fromPage}–${toPage}!`);
+            }
           }
         } finally {
           state.isProcessingBatch = false;
